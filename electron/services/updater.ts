@@ -1,5 +1,7 @@
-import { ipcMain, BrowserWindow, app, net } from "electron";
+import { ipcMain, BrowserWindow, app, net, shell } from "electron";
 import { autoUpdater, UpdateCheckResult } from "electron-updater";
+import * as fs from "fs";
+import * as path from "path";
 
 autoUpdater.autoDownload = false;
 autoUpdater.autoInstallOnAppQuit = true;
@@ -62,7 +64,7 @@ export async function fetchReleasesFromGitHub(
       if (!Array.isArray(list)) continue;
 
       for (const item of list) {
-        if (item.draft) continue;
+        if (item.draft || item.prerelease) continue;
         const rawTag = String(item.tag_name || "").replace(/^v/, "").trim();
         if (!rawTag) continue;
 
@@ -129,8 +131,127 @@ const notifyWindows = (channel: string, data: unknown) => {
   });
 };
 
+interface GitHubAssetInfo {
+  name: string;
+  browser_download_url: string;
+  size: number;
+}
+
+interface GitHubLatestRelease {
+  version: string;
+  releaseDate?: string;
+  releaseName?: string;
+  releaseNotes: string;
+  assets: GitHubAssetInfo[];
+}
+
+interface PendingManualUpdate {
+  version: string;
+  assetName: string;
+  downloadUrl: string;
+  totalSize: number;
+  downloadedPath: string | null;
+}
+
+let pendingManualUpdate: PendingManualUpdate | null = null;
 let isCheckingMultiRepo = false;
 let checkPromise: Promise<UpdateCheckResult | null> | null = null;
+
+async function fetchLatestGitHubRelease(owner: string, repo: string): Promise<GitHubLatestRelease | null> {
+  try {
+    const url = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
+    const res = await net.fetch(url, {
+      headers: {
+        "User-Agent": "LouvorJA-App",
+        Accept: "application/vnd.github.v3+json",
+      },
+    });
+
+    if (!res.ok) return null;
+
+    const item = (await res.json()) as Record<string, unknown>;
+    if (!item || item.draft || item.prerelease) return null;
+
+    const version = String(item.tag_name || "").replace(/^v/, "").trim();
+    if (!version) return null;
+
+    const rawAssets = Array.isArray(item.assets) ? (item.assets as Array<Record<string, unknown>>) : [];
+    const assets: GitHubAssetInfo[] = rawAssets
+      .filter((a) => a && typeof a.name === "string" && typeof a.browser_download_url === "string")
+      .map((a) => ({
+        name: String(a.name),
+        browser_download_url: String(a.browser_download_url),
+        size: Number(a.size) || 0,
+      }));
+
+    return {
+      version,
+      releaseDate: item.published_at ? String(item.published_at) : undefined,
+      releaseName: item.name ? String(item.name) : `v${version}`,
+      releaseNotes: item.body ? String(item.body) : "",
+      assets,
+    };
+  } catch (err) {
+    console.warn(`[Updater] Falha ao consultar release latest de ${owner}/${repo}:`, (err as Error).message);
+    return null;
+  }
+}
+
+function isTauriOrManualRelease(assets: GitHubAssetInfo[]): boolean {
+  const names = assets.map((a) => a.name.toLowerCase());
+  const hasElectronManifest = names.some((n) => n === "latest.yml" || n === "latest-mac.yml" || n === "latest-linux.yml");
+  const hasTauriManifest = names.includes("latest.json");
+  return hasTauriManifest || !hasElectronManifest;
+}
+
+function selectManualInstallerAsset(assets: GitHubAssetInfo[]): GitHubAssetInfo | null {
+  const candidates = assets.filter((a) => {
+    const lower = a.name.toLowerCase();
+    return (
+      !lower.endsWith(".sig") &&
+      !lower.endsWith(".blockmap") &&
+      !lower.endsWith(".sha256") &&
+      !lower.endsWith(".txt") &&
+      !lower.endsWith(".json") &&
+      !lower.endsWith(".yml") &&
+      !lower.endsWith(".yaml")
+    );
+  });
+
+  if (process.platform === "win32") {
+    return (
+      candidates.find((a) => a.name.toLowerCase().includes("setup") && a.name.toLowerCase().endsWith(".exe")) ||
+      candidates.find((a) => a.name.toLowerCase().endsWith(".exe") && !a.name.toLowerCase().includes("uninstall")) ||
+      candidates.find((a) => a.name.toLowerCase().endsWith(".msi")) ||
+      null
+    );
+  }
+
+  if (process.platform === "darwin") {
+    const dmgs = candidates.filter((a) => a.name.toLowerCase().endsWith(".dmg"));
+    if (process.arch === "arm64") {
+      return (
+        dmgs.find((a) => /arm64|aarch64/i.test(a.name)) ||
+        dmgs[0] ||
+        null
+      );
+    }
+    return (
+      dmgs.find((a) => /x64|x86_64|amd64/i.test(a.name)) ||
+      dmgs.find((a) => !/arm64|aarch64/i.test(a.name)) ||
+      dmgs[0] ||
+      null
+    );
+  }
+
+  // Linux
+  return (
+    candidates.find((a) => a.name.toLowerCase().endsWith(".appimage")) ||
+    candidates.find((a) => a.name.toLowerCase().endsWith(".deb")) ||
+    candidates.find((a) => a.name.toLowerCase().endsWith(".rpm")) ||
+    null
+  );
+}
 
 export async function checkForUpdatesMultiRepo(): Promise<UpdateCheckResult | null> {
   if (checkPromise) {
@@ -151,7 +272,55 @@ async function doCheckForUpdatesMultiRepo(): Promise<UpdateCheckResult | null> {
   let louvorError: Error | null = null;
 
   try {
-    // 1. Tenta o repositório da futura migração (louvorja/flute-app)
+    const currentVer = app.getVersion();
+
+    // 0. Verifica se louvorja/flute-app já possui uma release oficial (latest, não prerelease) do novo app Tauri
+    const fluteLatest = await fetchLatestGitHubRelease("louvorja", "flute-app");
+    if (fluteLatest && isVersionGreater(fluteLatest.version, currentVer) && isTauriOrManualRelease(fluteLatest.assets)) {
+      const installerAsset = selectManualInstallerAsset(fluteLatest.assets);
+      if (installerAsset) {
+        console.log(`[Updater] Nova versão Tauri detectada em louvorja/flute-app: ${fluteLatest.version} (${installerAsset.name})`);
+        pendingManualUpdate = {
+          version: fluteLatest.version,
+          assetName: installerAsset.name,
+          downloadUrl: installerAsset.browser_download_url,
+          totalSize: installerAsset.size,
+          downloadedPath: null,
+        };
+
+        const releases = await buildReleasesList(
+          currentVer,
+          fluteLatest.version,
+          fluteLatest.releaseNotes,
+          fluteLatest.releaseDate,
+          fluteLatest.releaseName,
+        );
+
+        notifyWindows("update-available", {
+          version: fluteLatest.version,
+          currentVersion: currentVer,
+          releaseDate: fluteLatest.releaseDate,
+          releaseNotes: fluteLatest.releaseNotes,
+          releases,
+          requiresManualInstall: true,
+          installerName: installerAsset.name,
+        });
+
+        return {
+          isUpdateAvailable: true,
+          updateInfo: {
+            version: fluteLatest.version,
+            releaseDate: fluteLatest.releaseDate || new Date().toISOString(),
+            releaseNotes: fluteLatest.releaseNotes,
+            releaseName: fluteLatest.releaseName,
+          },
+        } as unknown as UpdateCheckResult;
+      }
+    }
+
+    pendingManualUpdate = null;
+
+    // 1. Tenta o repositório da futura migração via electron-updater (louvorja/flute-app)
     try {
       console.log("[Updater] Verificando repositório de migração: louvorja/flute-app");
       autoUpdater.setFeedURL({ provider: "github", owner: "louvorja", repo: "flute-app" });
@@ -368,6 +537,101 @@ export function setupUpdater() {
   }, 5000);
 }
 
+async function downloadManualInstaller(target: PendingManualUpdate): Promise<boolean> {
+  const tempDir = path.join(app.getPath("temp"), "LouvorJA-Update");
+  if (!fs.existsSync(tempDir)) {
+    fs.mkdirSync(tempDir, { recursive: true });
+  }
+  const destPath = path.join(tempDir, target.assetName);
+
+  const response = await net.fetch(target.downloadUrl, {
+    redirect: "follow",
+    headers: { "User-Agent": "LouvorJA-App" },
+  });
+
+  if (!response.ok || !response.body) {
+    throw new Error(`HTTP ${response.status} ao baixar instalador ${target.assetName}`);
+  }
+
+  const headerLength = Number(response.headers.get("content-length")) || 0;
+  const totalBytes = headerLength || target.totalSize || 0;
+  let transferred = 0;
+  let lastReportTime = 0;
+  let lastBytes = 0;
+
+  const fileStream = fs.createWriteStream(destPath);
+  const reader = response.body.getReader();
+
+  try {
+    let reading = true;
+    while (reading) {
+      const { done, value } = await reader.read();
+      if (done) {
+        reading = false;
+        break;
+      }
+      if (value) {
+        await new Promise<void>((resolve, reject) => {
+          const ok = fileStream.write(Buffer.from(value), (err) => {
+            if (err) reject(err);
+          });
+          if (ok) resolve();
+          else fileStream.once("drain", resolve);
+        });
+
+        transferred += value.byteLength;
+        const now = Date.now();
+        if (now - lastReportTime >= 150) {
+          const elapsedSec = Math.max((now - (lastReportTime || now - 150)) / 1000, 0.1);
+          const bytesPerSecond = Math.round((transferred - lastBytes) / elapsedSec);
+          const percent = totalBytes > 0 ? Math.min(99, Math.round((transferred / totalBytes) * 100)) : 0;
+          notifyWindows("update-download-progress", {
+            percent,
+            bytesPerSecond,
+            transferred,
+            total: totalBytes,
+          });
+          lastReportTime = now;
+          lastBytes = transferred;
+        }
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      fileStream.end((err?: Error | null) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+
+    notifyWindows("update-download-progress", {
+      percent: 100,
+      bytesPerSecond: 0,
+      transferred,
+      total: totalBytes || transferred,
+    });
+
+    target.downloadedPath = destPath;
+    notifyWindows("update-downloaded", {
+      version: target.version,
+      currentVersion: app.getVersion(),
+      requiresManualInstall: true,
+      installerName: target.assetName,
+      installerPath: destPath,
+    });
+
+    return true;
+  } catch (err) {
+    try {
+      fileStream.destroy();
+      if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+    } catch {
+      // ignora erro ao limpar parcial
+    }
+    throw err;
+  }
+}
+
 export function registerUpdaterHandlers() {
   ipcMain.handle("check-for-updates", async () => {
     try {
@@ -381,6 +645,10 @@ export function registerUpdaterHandlers() {
 
   ipcMain.handle("download-update", async () => {
     try {
+      if (pendingManualUpdate) {
+        return await downloadManualInstaller(pendingManualUpdate);
+      }
+
       if (!app.isPackaged) {
         console.log("[Updater] Modo dev: simulando download de atualização para teste de UI...");
         for (let p = 15; p <= 100; p += 20) {
@@ -401,13 +669,40 @@ export function registerUpdaterHandlers() {
       await autoUpdater.downloadUpdate();
       return true;
     } catch (error: unknown) {
-      console.error("Download update error:", (error as Error).message);
+      const msg = (error as Error).message;
+      console.error("Download update error:", msg);
+      notifyWindows("update-error", { message: msg });
       return false;
     }
   });
 
-  ipcMain.handle("quit-and-install", () => {
+  ipcMain.handle("quit-and-install", async () => {
     (global as unknown as Record<string, boolean>).isQuitting = true;
+
+    if (pendingManualUpdate?.downloadedPath && fs.existsSync(pendingManualUpdate.downloadedPath)) {
+      const installerPath = pendingManualUpdate.downloadedPath;
+      console.log("[Updater] Abrindo instalador manual da nova versão:", installerPath);
+
+      if (process.platform === "linux" && installerPath.toLowerCase().endsWith(".appimage")) {
+        try {
+          fs.chmodSync(installerPath, 0o755);
+        } catch {
+          // ignora
+        }
+      }
+
+      const openError = await shell.openPath(installerPath);
+      if (openError) {
+        console.warn("[Updater] shell.openPath retornou aviso, exibindo na pasta:", openError);
+        shell.showItemInFolder(installerPath);
+      }
+
+      setTimeout(() => {
+        app.quit();
+      }, 600);
+      return;
+    }
+
     if (!app.isPackaged) {
       console.log("[Updater] Modo dev: quit-and-install acionado.");
       return;

@@ -86,10 +86,10 @@
           rounded="lg"
           class="text-none px-6 font-weight-bold"
           height="42"
-          prepend-icon="mdi-restart"
+          :prepend-icon="requiresManualInstall ? 'mdi-open-in-new' : 'mdi-restart'"
           @click="$emit('install-app')"
         >
-          {{ $t('modules.update.ready_to_install') }}
+          {{ requiresManualInstall ? $t('modules.update.open_installer') : $t('modules.update.ready_to_install') }}
         </v-btn>
 
         <!-- Erro -->
@@ -146,10 +146,10 @@
           rounded="lg"
           class="text-none px-6 font-weight-bold"
           height="42"
-          prepend-icon="mdi-restart"
+          :prepend-icon="requiresManualInstall ? 'mdi-open-in-new' : 'mdi-restart'"
           @click="$emit('install-app')"
         >
-          {{ $t('modules.update.ready_to_install') }}
+          {{ requiresManualInstall ? $t('modules.update.open_installer') : $t('modules.update.ready_to_install') }}
         </v-btn>
 
         <!-- Botão Atualizar Tudo -->
@@ -202,6 +202,10 @@ export default defineComponent({
       default: "",
     },
     isCombinedUpdating: {
+      type: Boolean,
+      default: false,
+    },
+    requiresManualInstall: {
       type: Boolean,
       default: false,
     },
