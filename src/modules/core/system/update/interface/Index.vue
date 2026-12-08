@@ -45,6 +45,23 @@
               :current-version="appInstalledVersion"
               :target-version="appTargetVersion"
             />
+            <div
+              v-if="appRequiresManualInstall"
+              class="mx-6 mb-4 pa-3 rounded-xl d-flex align-start"
+              style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); gap: 12px;"
+            >
+              <v-icon color="warning" size="22" class="mt-0.5 flex-shrink-0">
+                mdi-information-outline
+              </v-icon>
+              <div>
+                <div class="text-body-2 font-weight-bold" style="color: #f59e0b;">
+                  {{ $t('modules.update.manual_install_notice_title') }}
+                </div>
+                <div class="text-caption mt-1" style="color: var(--sidebar-text-secondary); line-height: 1.45;">
+                  {{ $t('modules.update.manual_install_notice_desc') }}
+                </div>
+              </div>
+            </div>
             <ReleaseAccordion
               :releases="appReleases"
               :single-notes="appReleaseNotes"
@@ -67,6 +84,23 @@
 
           <!-- Cenário C: Ambos Disponíveis -->
           <template v-else-if="viewMode === 'combined'">
+            <div
+              v-if="appRequiresManualInstall"
+              class="mx-6 mb-3 pa-3 rounded-xl d-flex align-start"
+              style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); gap: 12px;"
+            >
+              <v-icon color="warning" size="22" class="mt-0.5 flex-shrink-0">
+                mdi-information-outline
+              </v-icon>
+              <div>
+                <div class="text-body-2 font-weight-bold" style="color: #f59e0b;">
+                  {{ $t('modules.update.manual_install_notice_title') }}
+                </div>
+                <div class="text-caption mt-1" style="color: var(--sidebar-text-secondary); line-height: 1.45;">
+                  {{ $t('modules.update.manual_install_notice_desc') }}
+                </div>
+              </div>
+            </div>
             <CombinedUpdatesView
               :app-current-version="appInstalledVersion"
               :app-target-version="appTargetVersion"
@@ -100,6 +134,7 @@
           :db-progress="dbProgress"
           :db-status-text="dbStatusText"
           :is-combined-updating="isCombinedUpdating"
+          :requires-manual-install="appRequiresManualInstall"
           @dismiss="dismiss"
           @close="close"
           @update-app="startAppDownload"
@@ -143,6 +178,7 @@ export default defineComponent({
       appReleaseNotes: "",
       appReleases: [] as ReleaseViewItem[],
       appStatus: "idle" as "idle" | "checking" | "available" | "downloading" | "ready" | "error" | "not-available",
+      appRequiresManualInstall: false as boolean,
 
       // Estado do Banco de Dados
       dbLocalVersion: 0,
@@ -298,6 +334,7 @@ export default defineComponent({
         this.appStatus = "available";
         this.appTargetVersion = info.version || "";
         this.appReleaseNotes = info.releaseNotes || "";
+        this.appRequiresManualInstall = Boolean(info?.requiresManualInstall);
         if (info.currentVersion) {
           this.appInstalledVersion = info.currentVersion;
         }
@@ -310,6 +347,7 @@ export default defineComponent({
       window.electronAPI.onUpdateNotAvailable((info: any) => {
         this.isCheckingUpdates = false;
         this.appStatus = "not-available";
+        this.appRequiresManualInstall = false;
         if (info?.currentVersion) {
           this.appInstalledVersion = info.currentVersion;
         }
@@ -322,8 +360,11 @@ export default defineComponent({
         this.$appdata.set("modules.update.status", "downloading");
       });
 
-      window.electronAPI.onUpdateDownloaded(() => {
+      window.electronAPI.onUpdateDownloaded((info?: any) => {
         this.appStatus = "ready";
+        if (info && typeof info.requiresManualInstall === "boolean") {
+          this.appRequiresManualInstall = info.requiresManualInstall;
+        }
         this.$appdata.set("modules.update.status", "ready");
       });
 
